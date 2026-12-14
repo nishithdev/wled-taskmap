@@ -7,15 +7,18 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     CONF_EFFECT,
     CONF_ENTITY_ID,
+    CONF_ID,
     CONF_LEDS,
     CONF_NAME_,
     DOMAIN,
+    SIGNAL_RULES,
     SIGNAL_UPDATE,
 )
 
@@ -26,12 +29,38 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     manager = hass.data[DOMAIN][entry.entry_id]
-    entities = []
-    for idx, rule in enumerate(manager.rules):
-        if rule[CONF_EFFECT] == "fill" or not rule[CONF_ENTITY_ID]:
-            continue  # fill bars and static lights aren't on/off alerts
-        entities.append(RuleBinarySensor(manager, entry, idx))
-    async_add_entities(entities)
+    registry = er.async_get(hass)
+    prefix = f"{entry.entry_id}_rule_"
+    known: set[str] = set()
+
+    @callback
+    def _sync() -> None:
+        """Match entities to rules: one per alert rule, none left behind."""
+        # fill bars and static lights aren't on/off alerts
+        wanted = {
+            rule[CONF_ID]
+            for rule in manager.rules
+            if rule[CONF_EFFECT] != "fill" and rule[CONF_ENTITY_ID]
+        }
+        for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if (
+                reg_entry.unique_id.startswith(prefix)
+                and reg_entry.unique_id.removeprefix(prefix) not in wanted
+            ):
+                registry.async_remove(reg_entry.entity_id)  # also removes the entity
+        new = wanted - known
+        known.clear()
+        known.update(wanted)
+        async_add_entities(
+            RuleBinarySensor(manager, entry, rule[CONF_ID])
+            for rule in manager.rules
+            if rule[CONF_ID] in new
+        )
+
+    _sync()
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, f"{SIGNAL_RULES}_{entry.entry_id}", _sync)
+    )
 
 
 class RuleBinarySensor(BinarySensorEntity):
@@ -40,19 +69,17 @@ class RuleBinarySensor(BinarySensorEntity):
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
     _attr_should_poll = False
 
-    def __init__(self, manager, entry: ConfigEntry, idx: int) -> None:
+    def __init__(self, manager, entry: ConfigEntry, rule_id: str) -> None:
         self._manager = manager
-        self._idx = idx
-        rule = manager.rules[idx]
-        label = rule.get(CONF_NAME_) or rule[CONF_ENTITY_ID]
-        self._attr_unique_id = f"{entry.entry_id}_rule_{idx}"
-        self._attr_name = f"{entry.title} Alert: {label}"
+        self._entry = entry
+        self._rule_id = rule_id
+        self._attr_unique_id = f"{entry.entry_id}_rule_{rule_id}"
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                f"{SIGNAL_UPDATE}_{self._manager.entry.entry_id}",
+                f"{SIGNAL_UPDATE}_{self._entry.entry_id}",
                 self._handle_update,
             )
         )
@@ -62,16 +89,22 @@ class RuleBinarySensor(BinarySensorEntity):
         self.async_write_ha_state()
 
     @property
+    def name(self) -> str:
+        rule = self._manager.rule_by_id(self._rule_id) or {}
+        label = rule.get(CONF_NAME_) or rule.get(CONF_ENTITY_ID, "")
+        return f"{self._entry.title} Alert: {label}"
+
+    @property
     def is_on(self) -> bool:
-        return bool(self._manager.rule_alerts.get(self._idx))
+        return bool(self._manager.rule_alerts.get(self._rule_id))
 
     @property
     def extra_state_attributes(self) -> dict:
-        if self._idx >= len(self._manager.rules):
+        rule = self._manager.rule_by_id(self._rule_id)
+        if rule is None:
             return {}
-        rule = self._manager.rules[self._idx]
         return {
             "watched_entity": rule[CONF_ENTITY_ID],
             "leds": rule[CONF_LEDS],
-            "acknowledged": self._idx in self._manager.acked,
+            "acknowledged": self._rule_id in self._manager.acked,
         }

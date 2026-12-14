@@ -542,3 +542,42 @@ async def test_websocket_commands_end_to_end(hass, setup_entry, hass_ws_client):
     assert (await send("ack_rule", **target, index=0))["result"] == {"acked": []}
     assert (await send("ack_rule", **target))["error"]["code"] == "not_found"
     assert manager.rule_alerts["one"]
+
+
+async def test_save_from_an_old_cached_card_keeps_sensors(hass, setup_entry):
+    """Cards from before v0.20 send neither rule ids nor a revision."""
+    manager = await setup_entry(
+        mappings=[
+            rule("a", "sensor.a"),
+            rule("b", "sensor.b", [1]),
+            rule("b2", "sensor.b", [2]),
+            rule("c", "sensor.c", [3]),
+        ]
+    )
+    registry = er.async_get(hass)
+    registry.async_update_entity(
+        "binary_sensor.strip_alert_sensor_c", new_entity_id="binary_sensor.my_printer"
+    )
+
+    def sent(rule_id, **changes):
+        source = {**manager.rule_by_id(rule_id), **changes}
+        return {k: v for k, v in source.items() if k != "id"}
+
+    # reordered, "a" deleted, "c" moved to another LED, one rule added
+    await websocket(
+        hass,
+        ws_save_rules,
+        entry_id=manager.entry.entry_id,
+        rules=[
+            sent("c", leds=[7]),
+            sent("b2", color="00FF00"),
+            sent("b"),
+            sent("b", entity_id="sensor.new"),
+        ],
+    )
+    assert [r["id"] for r in manager.rules[:3]] == ["c", "b2", "b"]
+    assert manager.rules[3]["id"] not in {"a", "b", "b2", "c"}
+    assert (
+        hass.states.get("binary_sensor.my_printer").attributes["watched_entity"]
+        == "sensor.c"
+    )

@@ -203,6 +203,36 @@ def normalize_rules(rules: list[dict]) -> list[dict]:
     return result
 
 
+def adopt_rule_ids(rules: list[dict], current: list[dict]) -> list[dict]:
+    """Match rules sent without ids to the rules they came from.
+
+    Cards cached from before rules had ids drop them on every save. Without
+    this, each save would replace all binary sensors with new ones.
+    """
+
+    def content(rule: dict) -> dict:
+        return {k: v for k, v in normalize_rule(rule).items() if k != CONF_ID}
+
+    result = [dict(rule) for rule in rules]
+    used = {rule.get(CONF_ID) for rule in result}
+    free = [rule for rule in current if rule[CONF_ID] not in used]
+    # best match first: untouched rules, then edited ones
+    for same in (
+        lambda new, old: content(new) == content(old),
+        lambda new, old: new[CONF_ENTITY_ID] == old[CONF_ENTITY_ID]
+        and sorted(new[CONF_LEDS]) == old[CONF_LEDS],
+        lambda new, old: new[CONF_ENTITY_ID] == old[CONF_ENTITY_ID],
+    ):
+        for rule in result:
+            if rule.get(CONF_ID):
+                continue
+            match = next((old for old in free if same(rule, old)), None)
+            if match:
+                rule[CONF_ID] = match[CONF_ID]
+                free.remove(match)
+    return result
+
+
 def rules_revision(rules: list[dict]) -> str:
     """Fingerprint of a rule list, used to detect concurrent edits."""
     return hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()[:16]
@@ -1449,7 +1479,10 @@ async def ws_save_rules(hass, connection, msg) -> None:
             msg["id"], "conflict", "The rules were changed somewhere else"
         )
         return
-    rules = normalize_rules(msg["rules"])
+    rules = msg["rules"]
+    if "revision" not in msg:
+        rules = adopt_rule_ids(rules, current)
+    rules = normalize_rules(rules)
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_MAPPINGS: rules}
     )

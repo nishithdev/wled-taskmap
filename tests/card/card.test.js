@@ -29,7 +29,7 @@ class Server {
   async call(msg) {
     msg = structuredClone(msg); // sent as JSON in reality
     this.calls.push(msg);
-    if (msg.type.endsWith("get_config")) return { entries: this.ready ? [structuredClone(this.entry)] : [] };
+    if (msg.type.endsWith("get_config")) return { entries: this.ready ? [structuredClone(this.entry)] : [], version: this.version };
     if (msg.type.endsWith("save_rules")) {
       if (this.failSaves) throw { code: "unknown_error", message: "boom" };
       if (msg.revision !== this.entry.revision) throw { code: "conflict", message: "changed" };
@@ -40,9 +40,9 @@ class Server {
   }
 }
 
-async function mount({ entry, server = new Server(entry), state = "55", attributes = {} } = {}) {
-  const { window } = new JSDOM("<body></body>", { runScripts: "outside-only" });
-  window.eval(CARD);
+async function mount({ scripts = [CARD], entry, server = new Server(entry), state = "55", attributes = {} } = {}) {
+  const { window } = new JSDOM("<body></body>", { runScripts: "outside-only", url: "http://ha.test/" });
+  scripts.forEach((script) => window.eval(script));
   const card = window.document.createElement("wled-taskmap-card");
   card.setConfig({});
   window.document.body.append(card);
@@ -63,7 +63,7 @@ async function mount({ entry, server = new Server(entry), state = "55", attribut
   // Home Assistant pushes a new hass object, at least 5s after the last poll
   const update = async () => { card._lastPoll = 0; card.hass = { ...hass }; await settle(); };
   const fire = (el, type) => el.dispatchEvent(new window.Event(type, { bubbles: true }));
-  return { card, server, calls: server.calls, $, $$, openForm, update, fire };
+  return { window, card, server, calls: server.calls, $, $$, openForm, update, fire };
 }
 
 test("a numeric condition can be added and saved", async () => {
@@ -228,4 +228,58 @@ test("picking a color recolors the strip without replacing the input", async () 
   assert.ok(input.isConnected);
   assert.equal(card._form.color, "#00ff00");
   assert.equal($('.led[data-i="2"]').style.background, "rgb(0, 255, 0)");
+});
+
+const MANIFEST = JSON.parse(fs.readFileSync(
+  path.join(__dirname, "../../custom_components/wled_taskmap/manifest.json"), "utf8"));
+const withVersion = (version) => CARD.replace(/const CARD_VERSION = ".*";/, `const CARD_VERSION = "${version}";`);
+
+test("the card's version matches the manifest", () => {
+  assert.equal(CARD.match(/const CARD_VERSION = "(.*)";/)[1], MANIFEST.version);
+});
+
+test("an outdated card offers a reload, a current or newer one doesn't", async () => {
+  for (const [card, backend, outdated] of [
+    ["0.9.1", "0.19.0", true], ["0.19.0", "0.19.1", true], ["0.19.0", "1.0.0", true],
+    ["0.19.0", "0.19.0", false], ["0.20.0", "0.19.0", false], ["0.19.0", undefined, false],
+  ]) {
+    const server = new Server();
+    server.version = backend;
+    const { $ } = await mount({ server, scripts: [withVersion(card)] });
+    assert.equal(!!$(".reloadbtn"), outdated, `card ${card}, integration ${backend}`);
+  }
+});
+
+test("an open dashboard notices an update, and gives advice if reloading didn't help", async () => {
+  const server = new Server();
+  server.version = "0.19.0";
+  const { window, card, $, update } = await mount({ server, scripts: [withVersion("0.19.0")] });
+  assert.equal($(".reloadbtn"), null);
+  server.version = "0.20.0";
+  await update();
+  assert.match($(".banner").textContent, /was updated/);
+  window.sessionStorage.setItem("wled-taskmap-reload", "0.20.0"); // set by the button
+  card._render();
+  assert.match($(".banner").textContent, /Clear your browser's/);
+});
+
+test("the new card takes over from an older one that a cached page loaded first", async () => {
+  const OLD = fs.readFileSync(path.join(__dirname, "fixtures/card-0.19.0.js"), "utf8");
+  const { window, card, server, $, openForm, update } = await mount({ scripts: [OLD, CARD] });
+  assert.equal(window.customCards.length, 1);
+  openForm();
+  $(".cmpop").value = "<";
+  $(".cmpval").value = "20";
+  $(".addcmp").click(); // broken in 0.19.0
+  card._selected.add(1);
+  await card._submitForm();
+  assert.equal(server.entry.rules[0].alert_states, "unavailable,error,<20");
+  server.edit([...server.entry.rules, rule()]);
+  await update();
+  assert.equal(card._rules.length, 2);
+});
+
+test("loading the card twice is harmless", async () => {
+  const { $ } = await mount({ scripts: [CARD, CARD] });
+  assert.ok($(".strip"));
 });

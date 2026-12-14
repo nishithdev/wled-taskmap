@@ -126,6 +126,8 @@ SET_ALERT_SCHEMA = vol.Schema(
 
 COMPARATORS = (">=", "<=", "!=", ">", "<", "=")
 
+DATA_CARD = f"{DOMAIN}_card"  # version and URL of the bundled card
+
 _RULE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 # Changing any of these restarts a rule's evaluation (timer, silence, state);
@@ -1437,7 +1439,8 @@ def ws_get_config(hass, connection, msg) -> None:
                 "webhook_id": manager.webhook_id,
             }
         )
-    connection.send_result(msg["id"], {"entries": entries})
+    version = hass.data.get(DATA_CARD, {}).get("version")
+    connection.send_result(msg["id"], {"entries": entries, "version": version})
 
 
 @websocket_api.websocket_command(
@@ -1689,16 +1692,22 @@ async def _async_setup_shared(hass: HomeAssistant) -> None:
         )
     except ImportError:
         hass.http.register_static_path(CARD_URL, str(card_path), True)
-    # Version the module URL so browsers/apps fetch the new card after an
-    # update instead of serving a stale cached copy (no hard refresh needed).
     try:
         from homeassistant.loader import async_get_integration
 
-        version = (await async_get_integration(hass, DOMAIN)).version
+        version = str((await async_get_integration(hass, DOMAIN)).version)
     except Exception:  # noqa: BLE001
         version = "0"
-    add_extra_js_url(hass, f"{CARD_URL}?v={version}")
-    await _async_check_card_cache(hass, version)
+    # A new URL for every new card, so browsers never reuse a cached old one.
+    # The content hash covers changes that come without a version bump.
+    content = await hass.async_add_executor_job(card_path.read_bytes)
+    digest = hashlib.sha256(content).hexdigest()[:8]
+    hass.data[DATA_CARD] = {
+        "version": version,
+        "url": f"{CARD_URL}?v={version}-{digest}",
+    }
+    in_resources = await _async_load_card(hass)
+    await _async_check_card_cache(hass, version, warn=not in_resources)
 
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_rules)
@@ -1711,18 +1720,66 @@ async def _async_setup_shared(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_test_rule)
 
 
-async def _async_check_card_cache(hass: HomeAssistant, version: str) -> None:
-    """Warn companion-app users once when the card asset changed underneath a cached webview.
+def _dashboard_resources(hass: HomeAssistant):
+    """Return the editable dashboard resource list, or None in YAML mode."""
+    lovelace = hass.data.get("lovelace")
+    if isinstance(lovelace, dict):  # before Home Assistant 2025.2
+        resources = lovelace.get("resources")
+    else:
+        resources = getattr(lovelace, "resources", None)
+    return resources if hasattr(resources, "async_create_item") else None
 
-    The companion app's webview caches the frontend shell more aggressively than a
-    browser tab, so `add_extra_js_url` alone doesn't reach devices that already
-    rendered a dashboard before this update. A Repairs issue is delivered over the
-    API/websocket (not the cached shell), so it reaches those devices even though
-    the card itself still won't load until the user clears the app's cache.
+
+def _card_resources(resources) -> list[dict]:
+    return [
+        item
+        for item in resources.async_items()
+        if item.get("url", "").partition("?")[0] == CARD_URL
+    ]
+
+
+async def _async_load_card(hass: HomeAssistant) -> bool:
+    """Have dashboards load the card; returns whether it's a dashboard resource.
+
+    Dashboards fetch their resources over the websocket, so even a page that the
+    companion app cached long ago gets the current card. Extra JS URLs are part
+    of the page itself, so they are only the fallback for YAML-managed resources.
+    """
+    url = hass.data[DATA_CARD]["url"]
+    resources = _dashboard_resources(hass)
+    if resources is not None:
+        try:
+            # Loads the stored list if needed. Adding to a list that isn't
+            # loaded yet would overwrite the user's other resources.
+            await resources.async_get_info()
+            wanted = {"res_type": "module", "url": url}
+            current, *duplicates = _card_resources(resources) or [None]
+            if current is None:
+                await resources.async_create_item(wanted)
+            elif current["url"] != url:
+                await resources.async_update_item(current["id"], wanted)
+            for item in duplicates:
+                await resources.async_delete_item(item["id"])
+            return True
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not add the card to dashboard resources: %s", err)
+    add_extra_js_url(hass, url)
+    return False
+
+
+async def _async_check_card_cache(
+    hass: HomeAssistant, version: str, warn: bool
+) -> None:
+    """Warn companion-app users once when the card changed in YAML mode.
+
+    There the card's URL is part of the page, which the companion app caches
+    more aggressively than a browser tab. A Repairs issue is delivered over the
+    API/websocket, so it reaches those devices even though the card itself won't
+    load until the user clears the app's cache.
     """
     store = Store(hass, 1, f"{DOMAIN}_card_version")
     last_version = (await store.async_load()) or {}
-    if last_version.get("version") and last_version["version"] != version:
+    if warn and last_version.get("version") not in (None, version):
         ir.async_create_issue(
             hass,
             DOMAIN,
@@ -1856,6 +1913,8 @@ def _async_migrate_rule_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_migrate_rule_ids(hass, entry)
+    # Again here: removing the last strip also removes the card
+    await _async_load_card(hass)
 
     manager = TaskMapManager(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = manager
@@ -1897,3 +1956,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     manager: TaskMapManager = hass.data[DOMAIN].pop(entry.entry_id)
     await manager.async_stop()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the card from dashboard resources along with the last strip."""
+    others = hass.config_entries.async_entries(DOMAIN)
+    if any(other.entry_id != entry.entry_id for other in others):
+        return
+    resources = _dashboard_resources(hass)
+    if resources is None:
+        return
+    await resources.async_get_info()
+    for item in _card_resources(resources):
+        await resources.async_delete_item(item["id"])

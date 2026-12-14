@@ -1,6 +1,9 @@
 /* WLED Task Map card - visual LED rule builder.
    Add via dashboard: type "custom:wled-taskmap-card" (appears in the card picker). */
 
+// Keep in step with "version" in manifest.json (checked by the tests)
+const CARD_VERSION = "0.19.0";
+
 const SUGGESTED_STATES = ["unavailable", "unknown", "error", "problem", "on", "off", "open", "failed", "idle"];
 
 // Known possible states per domain (besides unavailable/unknown, which always apply)
@@ -51,6 +54,13 @@ function num(value, fallback) {
   return Number.isNaN(n) ? fallback : n;
 }
 
+// Whether version a is older than b, e.g. "0.9.1" < "0.19.0"
+function isOlder(a, b) {
+  const [x, y] = [a, b].map((v) => String(v).split(".").map((n) => parseInt(n, 10) || 0));
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0);
+  return false;
+}
+
 class WledTaskmapCard extends HTMLElement {
   constructor() {
     super();
@@ -68,7 +78,6 @@ class WledTaskmapCard extends HTMLElement {
     this._dragging = false;
     this._dragMode = true;
     this._loaded = false;
-    this._saveSeq = 0; // changes whenever a save starts or ends
   }
 
   setConfig(config) { this._config = config || {}; }
@@ -95,6 +104,7 @@ class WledTaskmapCard extends HTMLElement {
 
   async _fetchEntry() {
     const data = await this._hass.callWS({ type: "wled_taskmap/get_config" });
+    this._serverVersion = data.version;
     return (data.entries || []).find((e) => e.entry_id === this._entry.entry_id);
   }
 
@@ -104,7 +114,7 @@ class WledTaskmapCard extends HTMLElement {
       const fresh = await this._fetchEntry();
       // Skipped updates are picked up by the next poll
       if (!fresh || seq !== this._saveSeq || this._formOpen || this._busy()) return;
-      const key = JSON.stringify([fresh.active, fresh.alerting, fresh.acked, fresh.offline, fresh.pet?.mood, fresh.paused, fresh.revision, fresh.led_count]);
+      const key = JSON.stringify([fresh.active, fresh.alerting, fresh.acked, fresh.offline, fresh.pet?.mood, fresh.paused, fresh.revision, fresh.led_count, this._serverVersion]);
       if (key !== this._liveKey) {
         this._liveKey = key;
         Object.assign(this._entry, {
@@ -159,6 +169,7 @@ class WledTaskmapCard extends HTMLElement {
   async _load() {
     try {
       const data = await this._hass.callWS({ type: "wled_taskmap/get_config" });
+      this._serverVersion = data.version;
       const entries = data.entries || [];
       this._entry = this._config.entry_id
         ? entries.find((e) => e.entry_id === this._config.entry_id)
@@ -318,6 +329,22 @@ class WledTaskmapCard extends HTMLElement {
     } catch (e) {
       this._flash("Import failed: " + (e.message || e));
     }
+  }
+
+  // Shown when this page still runs an older card than the integration, e.g. a
+  // dashboard that stayed open during an update
+  _updateHtml() {
+    if (!this._serverVersion || !isOlder(CARD_VERSION, this._serverVersion)) return "";
+    let tried = false;
+    try { tried = sessionStorage.getItem("wled-taskmap-reload") === this._serverVersion; } catch (e) { /* storage blocked */ }
+    return `<div class="banner undo"><ha-icon icon="mdi:update"></ha-icon> ${tried
+      ? "Still showing the old card. Clear your browser's or the companion app's cache, then reopen it."
+      : "This card was updated."} <button class="chip reloadbtn">Reload</button></div>`;
+  }
+
+  _reload() {
+    try { sessionStorage.setItem("wled-taskmap-reload", this._serverVersion); } catch (e) { /* storage blocked */ }
+    location.reload();
   }
 
   _moreInfo(entityId) {
@@ -769,6 +796,7 @@ class WledTaskmapCard extends HTMLElement {
       </style>
       <ha-card>
         <h2>LED Alerts</h2>
+        ${this._updateHtml()}
         ${this._entry.offline ? `<div class="banner"><ha-icon icon="mdi:alert-circle-outline"></ha-icon> WLED unreachable${this._entry.offline_since ? " since " + new Date(this._entry.offline_since).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : ""} — check power/network</div>` : ""}
         ${this._undo ? `<div class="banner undo">Rule deleted <button class="chip undobtn">Undo</button></div>` : ""}
         ${this._entry.paused ? `<div class="banner undo"><ha-icon icon="mdi:pause-circle-outline"></ha-icon> All alerts are paused (switch) <button class="chip resumebtn">Resume</button></div>` : ""}
@@ -892,6 +920,7 @@ class WledTaskmapCard extends HTMLElement {
       b.addEventListener("click", () => this._togglePause(+b.dataset.pause)));
     root.querySelectorAll("[data-dup]").forEach((b) =>
       b.addEventListener("click", () => this._duplicate(+b.dataset.dup)));
+    root.querySelector(".reloadbtn")?.addEventListener("click", () => this._reload());
     root.querySelector(".undobtn")?.addEventListener("click", () => this._undoDelete());
     root.querySelectorAll("[data-starter]").forEach((b) =>
       b.addEventListener("click", () => {
@@ -1034,10 +1063,27 @@ class WledTaskmapCard extends HTMLElement {
   }
 }
 
-customElements.define("wled-taskmap-card", WledTaskmapCard);
+// On the prototype rather than in the constructor, see below
+WledTaskmapCard.prototype._saveSeq = 0; // changes whenever a save starts or ends
+WledTaskmapCard.version = CARD_VERSION;
+
+const defined = customElements.get("wled-taskmap-card");
+if (!defined) {
+  customElements.define("wled-taskmap-card", WledTaskmapCard);
+} else if (isOlder(defined.version || "0", CARD_VERSION)) {
+  // A cached page loaded an older card first. Elements can't be redefined, so
+  // give the old class the new behavior. Its constructor stays the old one: new
+  // instance fields need a default on the prototype.
+  for (const [from, to] of [[WledTaskmapCard.prototype, defined.prototype], [WledTaskmapCard, defined]]) {
+    const { constructor, prototype, length, name, ...members } = Object.getOwnPropertyDescriptors(from);
+    Object.defineProperties(to, members);
+  }
+}
 window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "wled-taskmap-card",
-  name: "WLED Task Map",
-  description: "Visually map entities and tasks to LEDs: tap pixels, pick an entity, state and color.",
-});
+if (!window.customCards.some((card) => card.type === "wled-taskmap-card")) {
+  window.customCards.push({
+    type: "wled-taskmap-card",
+    name: "WLED Task Map",
+    description: "Visually map entities and tasks to LEDs: tap pixels, pick an entity, state and color.",
+  });
+}

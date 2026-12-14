@@ -23,7 +23,7 @@ There is no cloud involved; everything is local HTTP between Home Assistant and 
 
 ## The card
 
-The **WLED Task Map** card is bundled with the integration and registered automatically — you do not need to add a Lovelace resource. Add it from the dashboard card picker ("WLED Task Map").
+The **WLED Task Map** card is bundled with the integration and registered automatically as a dashboard resource — you do not need to add it yourself. After an update, dashboards pick up the new card the next time they load; one that was open all along shows a **Reload** button. Add it from the dashboard card picker ("WLED Task Map").
 
 Card YAML (optional):
 
@@ -241,6 +241,16 @@ Add the integration once per WLED device (each with its own IP). Add one card pe
 
 ## Troubleshooting
 
+**The card is outdated after an update, or the app says "Custom element doesn't exist".** Reload the page. If you manage dashboard resources in YAML (`resource_mode: yaml`), the card can't register itself there and the companion app may keep an old copy: add the resource yourself, and change the number after `?v=` whenever you update:
+
+```yaml
+lovelace:
+  resource_mode: yaml
+  resources:
+    - url: /wled_taskmap/wled-taskmap-card.js?v=1
+      type: module
+```
+
 **The card isn't in the card picker.** Hard-refresh the browser (Ctrl/Cmd+Shift+R). In the companion app: close and reopen, or Settings → Companion App → Debugging → Reset frontend cache.
 
 **"No WLED Task Map device found" in the card.** The integration isn't set up yet — Settings → Devices & Services → Add Integration → WLED Task Map.
@@ -257,7 +267,7 @@ Add the integration once per WLED device (each with its own IP). Add one card pe
 
 ## Uninstalling
 
-1. Remove the device(s): Settings → Devices & Services → WLED Task Map → delete.
+1. Remove the device(s): Settings → Devices & Services → WLED Task Map → delete. Removing the last one also removes the card from your dashboard resources.
 2. Remove the card(s) from dashboards.
 3. Uninstall via HACS, restart HA.
 

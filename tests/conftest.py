@@ -114,8 +114,9 @@ async def setup_entry(hass, strips):
 
     with (
         patch.object(integration, "async_get_clientsession", lambda hass: FakeSession(strips)),
-        patch.object(integration, "add_extra_js_url"),
+        patch.object(integration, "add_extra_js_url") as extra_js,
     ):
+        _setup.extra_js = extra_js
         yield _setup
         for entry in entries:
             if entry.state is ConfigEntryState.LOADED:

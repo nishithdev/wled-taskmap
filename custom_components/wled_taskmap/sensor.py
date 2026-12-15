@@ -46,7 +46,7 @@ class ActiveAlertsSensor(SensorEntity):
 
     @property
     def native_value(self) -> int:
-        return len(self._manager.active_alerts)
+        return self._manager.alert_count
 
     @property
     def extra_state_attributes(self) -> dict:

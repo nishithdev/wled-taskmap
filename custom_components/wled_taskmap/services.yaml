@@ -17,6 +17,12 @@ set_alert:
       default: FF0000
       selector:
         text:
+    entry_id:
+      name: Strip
+      description: Which WLED strip to use. Defaults to the first one you added.
+      selector:
+        config_entry:
+          integration: wled_taskmap
 
 clear_alert:
   name: Clear alert
@@ -30,7 +36,20 @@ clear_alert:
           min: 0
           max: 1024
           mode: box
+    entry_id:
+      name: Strip
+      description: Which WLED strip to use. Defaults to the first one you added.
+      selector:
+        config_entry:
+          integration: wled_taskmap
 
 clear_all:
   name: Clear all alerts
   description: Clear all manually-set LED alerts.
+  fields:
+    entry_id:
+      name: Strip
+      description: Which WLED strip to use. Defaults to the first one you added.
+      selector:
+        config_entry:
+          integration: wled_taskmap

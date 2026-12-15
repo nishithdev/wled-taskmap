@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import re
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -13,7 +17,8 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import entity_registry as er
@@ -24,10 +29,12 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 from .const import (
     ATTR_COLOR,
+    ATTR_ENTRY_ID,
     ATTR_LED,
     BLINK_INTERVAL,
     CARD_URL,
@@ -45,6 +52,7 @@ from .const import (
     CONF_FILL_MIN,
     CONF_FOR_MINUTES,
     CONF_HOST,
+    CONF_ID,
     CONF_LED,
     CONF_LED_COUNT,
     CONF_LEDS,
@@ -72,6 +80,7 @@ from .const import (
     SERVICE_CLEAR_ALERT,
     SERVICE_CLEAR_ALL,
     SERVICE_SET_ALERT,
+    SIGNAL_RULES,
     SIGNAL_UPDATE,
 )
 
@@ -79,15 +88,57 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = ["binary_sensor", "button", "sensor", "switch"]
 
+CLEAR_ALERT_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_LED): cv.positive_int,
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+    }
+)
+CLEAR_ALL_SCHEMA = vol.Schema({vol.Optional(ATTR_ENTRY_ID): cv.string})
+
+_HEX_COLOR = re.compile(r"(?:[0-9A-F]{6}|[0-9A-F]{8})")  # RRGGBB or RRGGBBWW
+
+
+def parse_color(value) -> str | None:
+    """Return value as bare upper-case hex, or None if it isn't a hex color.
+
+    Colors end up in WLED payloads and in the card's markup, so every entry
+    point (rules, services, webhook, stored state) goes through this.
+    """
+    color = str(value or "").strip().removeprefix("#").upper()
+    return color if _HEX_COLOR.fullmatch(color) else None
+
+
+def _color_schema(value) -> str:
+    color = parse_color(value)
+    if color is None:
+        raise vol.Invalid("expected a hex color such as FF0000")
+    return color
+
+
 SET_ALERT_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_LED): cv.positive_int,
-        vol.Optional(ATTR_COLOR, default=DEFAULT_COLOR): cv.string,
+        vol.Optional(ATTR_COLOR, default=DEFAULT_COLOR): _color_schema,
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
     }
 )
-CLEAR_ALERT_SCHEMA = vol.Schema({vol.Required(ATTR_LED): cv.positive_int})
 
 COMPARATORS = (">=", "<=", "!=", ">", "<", "=")
+
+_RULE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+# Changing any of these restarts a rule's evaluation (timer, silence, state);
+# other edits such as color or name leave a running alert alone.
+TRIGGER_KEYS = (
+    CONF_ENTITY_ID,
+    CONF_ALERT_STATES,
+    CONF_EFFECT,
+    CONF_ENABLED,
+    CONF_FOR_MINUTES,
+    CONF_COND_ENTITY,
+    CONF_COND_STATE,
+)
 
 
 def normalize_rule(rule: dict) -> dict:
@@ -114,12 +165,14 @@ def normalize_rule(rule: dict) -> dict:
 
     fill_min = _num(CONF_FILL_MIN, 0.0)
     fill_max = _num(CONF_FILL_MAX, 100.0)
-    if fill_max <= fill_min:
+    if fill_max == fill_min:  # max < min is fine: the bar fills as it drops
         fill_max = fill_min + 1.0
-    color2 = str(rule.get(CONF_COLOR2, "") or "").lstrip("#").upper()
-    if color2 != "RAINBOW" and len(color2) != 6:
-        color2 = ""
+    color2 = str(rule.get(CONF_COLOR2, "") or "").upper()
+    if color2 != "RAINBOW":
+        color2 = parse_color(color2) or ""
+    rule_id = str(rule.get(CONF_ID, "") or "")
     return {
+        CONF_ID: rule_id if _RULE_ID.fullmatch(rule_id) else uuid.uuid4().hex,
         CONF_FILL_MIN: fill_min,
         CONF_FILL_MAX: fill_max,
         CONF_COLOR2: color2,
@@ -130,11 +183,64 @@ def normalize_rule(rule: dict) -> dict:
         CONF_NOTIFY: str(rule.get(CONF_NOTIFY, "") or ""),
         CONF_ENTITY_ID: rule[CONF_ENTITY_ID],
         CONF_LEDS: leds,
-        CONF_COLOR: str(rule.get(CONF_COLOR, DEFAULT_COLOR)).lstrip("#").upper(),
+        CONF_COLOR: parse_color(rule.get(CONF_COLOR)) or DEFAULT_COLOR,
         CONF_ALERT_STATES: rule.get(CONF_ALERT_STATES, DEFAULT_ALERT_STATES),
         CONF_EFFECT: effect,
         CONF_FOR_MINUTES: for_minutes,
     }
+
+
+def normalize_rules(rules: list[dict]) -> list[dict]:
+    """Normalize a rule list, making sure every rule has its own id."""
+    result: list[dict] = []
+    seen: set[str] = set()
+    for raw in rules:
+        rule = normalize_rule(raw)
+        if rule[CONF_ID] in seen:
+            rule[CONF_ID] = uuid.uuid4().hex
+        seen.add(rule[CONF_ID])
+        result.append(rule)
+    return result
+
+
+def adopt_rule_ids(rules: list[dict], current: list[dict]) -> list[dict]:
+    """Match rules sent without ids to the rules they came from.
+
+    Cards cached from before rules had ids drop them on every save. Without
+    this, each save would replace all binary sensors with new ones.
+    """
+
+    def content(rule: dict) -> dict:
+        return {k: v for k, v in normalize_rule(rule).items() if k != CONF_ID}
+
+    result = [dict(rule) for rule in rules]
+    used = {rule.get(CONF_ID) for rule in result}
+    free = [rule for rule in current if rule[CONF_ID] not in used]
+    # best match first: untouched rules, then edited ones
+    for same in (
+        lambda new, old: content(new) == content(old),
+        lambda new, old: new[CONF_ENTITY_ID] == old[CONF_ENTITY_ID]
+        and sorted(new[CONF_LEDS]) == old[CONF_LEDS],
+        lambda new, old: new[CONF_ENTITY_ID] == old[CONF_ENTITY_ID],
+    ):
+        for rule in result:
+            if rule.get(CONF_ID):
+                continue
+            match = next((old for old in free if same(rule, old)), None)
+            if match:
+                rule[CONF_ID] = match[CONF_ID]
+                free.remove(match)
+    return result
+
+
+def rules_revision(rules: list[dict]) -> str:
+    """Fingerprint of a rule list, used to detect concurrent edits."""
+    return hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def is_alert_rule(rule: dict) -> bool:
+    """Whether a rule is an on/off alert, not a fill bar or a static light."""
+    return rule[CONF_EFFECT] != "fill" and bool(rule[CONF_ENTITY_ID])
 
 
 def _dim(color: str, factor: float) -> str:
@@ -219,14 +325,12 @@ class TaskMapManager:
         self.hass = hass
         self.entry = entry
         self.host: str = entry.data[CONF_HOST]
-        self.segment: int = entry.options.get(
-            CONF_SEGMENT, entry.data.get(CONF_SEGMENT, DEFAULT_SEGMENT)
-        )
-        self.rules: list[dict] = [
-            normalize_rule(r) for r in entry.options.get(CONF_MAPPINGS, [])
-        ]
+        self.title: str = entry.title
+        self.segment: int = self._configured_segment
+        self.rules: list[dict] = normalize_rules(entry.options.get(CONF_MAPPINGS, []))
         self.led_count: int = 30
-        self.rule_alerts: dict[int, bool] = {}
+        # Per-rule state is keyed by rule id, so it survives edits and reorders
+        self.rule_alerts: dict[str, bool] = {}
         self.manual_alerts: dict[int, str] = {}
         # snapshot of the strip (led -> hex) taken before we started painting
         self.snapshot: dict[int, str] | None = None
@@ -236,7 +340,9 @@ class TaskMapManager:
         self._store = Store(hass, 1, f"{DOMAIN}.painted_{entry.entry_id}")
         self._phase = True  # blink phase
         self._was_quiet: bool | None = None
-        self._strip_was_on = True  # strip power state before strip_off quiet
+        # Strip power before strip_off quiet hours began; None outside them.
+        # Persisted, so a restart during the window doesn't lose it.
+        self._strip_was_on: bool | None = None
         self._unsub_state = None
         self._unsub_blink = None
         self._unsub_minute = None
@@ -250,23 +356,34 @@ class TaskMapManager:
         self._pet_phase = 0
         self._pet_sleeping = False
         self._unsub_pet = None
-        self._had_alerts = False  # power-on only on the none->some transition
-        # rule idx -> state string at acknowledgement; suppressed until it changes
-        self.acked: dict[int, str] = {}
+        # What the strip was last powered on for (see _needs_power)
+        self._had_active = False
+        self._seen_alerts: set = set()
+        self._stopped = False
+        # rule id -> state string at acknowledgement; suppressed until it changes
+        self.acked: dict[str, str] = {}
         self.offline_since: str | None = None
         self._last_uptime: int | None = None
         self._unsub_health = None
         # Week board
         self.week: dict = entry.options.get(CONF_WEEK) or {}
-        self._unsub_week = None
         # Global pause (switch entity); persisted across restarts
         self.paused = False
         self.webhook_id: str = ""
-        # rule idx -> cancel callback for a pending "for N minutes" timer
-        self._pending: dict[int, callback] = {}
-        # rule idx -> last alert state written to the logbook
-        self._last_logged: dict[int, bool] = {}
+        # rule id -> cancel callback for a pending "for N minutes" timer
+        self._pending: dict[str, callback] = {}
+        # rule id -> last alert state written to the logbook
+        self._last_logged: dict[str, bool] = {}
+        # entity ids we currently have a "missing entity" Repairs issue for
+        self._missing: set[str] = set()
+        self._unsub_started = None
         self._lock = asyncio.Lock()
+
+    @property
+    def _configured_segment(self) -> int:
+        return self.entry.options.get(
+            CONF_SEGMENT, self.entry.data.get(CONF_SEGMENT, DEFAULT_SEGMENT)
+        )
 
     # ---------- quiet hours ----------
 
@@ -344,9 +461,16 @@ class TaskMapManager:
                 return value in ("unavailable", "unknown")
         return any(_match_condition(t, value) for t in tokens)
 
-    def _cancel_pending(self, idx: int) -> None:
-        if idx in self._pending:
-            self._pending.pop(idx)()
+    def _cancel_pending(self, rule_id: str) -> None:
+        if rule_id in self._pending:
+            self._pending.pop(rule_id)()
+
+    def _forget(self, rule_id: str) -> None:
+        """Drop all runtime state of a rule that was removed or redefined."""
+        self._cancel_pending(rule_id)
+        self.rule_alerts.pop(rule_id, None)
+        self.acked.pop(rule_id, None)
+        self._last_logged.pop(rule_id, None)
 
     def _cond_ok(self, rule: dict) -> bool:
         """Optional per-rule condition: active only while entity is in state."""
@@ -359,68 +483,64 @@ class TaskMapManager:
         wanted = rule.get(CONF_COND_STATE, "") or "on"
         return state.state.lower() == wanted.lower()
 
-    def refresh_entity(self, entity_id: str) -> None:
-        state = self.hass.states.get(entity_id)
-        for idx, rule in enumerate(self.rules):
-            if rule[CONF_ENTITY_ID] != entity_id:
-                continue
-            if not rule.get(CONF_ENABLED, True):
-                self._cancel_pending(idx)
-                self.rule_alerts[idx] = False
-                continue
-            raw = self._is_alert(rule, state) and self._cond_ok(rule)
-            if raw and idx in self.acked:
-                if state is not None and state.state == self.acked[idx]:
-                    # acknowledged: stay quiet until the state changes
-                    self._cancel_pending(idx)
-                    self.rule_alerts[idx] = False
-                    continue
-                self.acked.pop(idx, None)  # state moved on: ack expires
-            if not raw:
-                self.acked.pop(idx, None)
-            if not raw:
-                self._cancel_pending(idx)
-                self.rule_alerts[idx] = False
-                continue
-            if self.rule_alerts.get(idx):
-                continue  # already alerting
-            delay = rule.get(CONF_FOR_MINUTES, 0)
-            if delay <= 0:
-                self.rule_alerts[idx] = True
-            elif idx not in self._pending:
-                self._pending[idx] = async_call_later(
-                    self.hass, delay * 60, self._make_delayed(idx)
-                )
+    def _evaluate(self, rule: dict) -> None:
+        """Bring one rule's alert state in line with its entity."""
+        rule_id = rule[CONF_ID]
+        if not rule[CONF_ENABLED]:
+            self._cancel_pending(rule_id)
+            self.rule_alerts[rule_id] = False
+            return
+        entity_id = rule[CONF_ENTITY_ID]
+        state = self.hass.states.get(entity_id) if entity_id else None
+        if not (self._is_alert(rule, state) and self._cond_ok(rule)):
+            self.acked.pop(rule_id, None)
+            self._cancel_pending(rule_id)
+            self.rule_alerts[rule_id] = False
+            return
+        if rule_id in self.acked:
+            if state is not None and state.state == self.acked[rule_id]:
+                # acknowledged: stay quiet until the state changes
+                self._cancel_pending(rule_id)
+                self.rule_alerts[rule_id] = False
+                return
+            self.acked.pop(rule_id)  # state moved on: ack expires
+        if self.rule_alerts.get(rule_id):
+            return  # already alerting
+        delay = rule[CONF_FOR_MINUTES] if entity_id else 0
+        if delay <= 0:
+            self.rule_alerts[rule_id] = True
+        elif rule_id not in self._pending:
+            self._pending[rule_id] = async_call_later(
+                self.hass, delay * 60, self._make_delayed(rule_id)
+            )
 
-    def _make_delayed(self, idx: int):
+    def _make_delayed(self, rule_id: str):
         @callback
         def _fire(_now) -> None:
-            self._pending.pop(idx, None)
-            if idx >= len(self.rules):
+            self._pending.pop(rule_id, None)
+            rule = self.rule_by_id(rule_id)
+            if rule is None:
                 return
-            rule = self.rules[idx]
             state = self.hass.states.get(rule[CONF_ENTITY_ID])
             if self._is_alert(rule, state):  # still true after the delay
-                self.rule_alerts[idx] = True
+                self.rule_alerts[rule_id] = True
                 self.hass.async_create_task(self.push())
 
         return _fire
 
+    def rule_by_id(self, rule_id: str) -> dict | None:
+        return next((r for r in self.rules if r[CONF_ID] == rule_id), None)
+
     def refresh_all(self) -> None:
-        for idx, rule in enumerate(self.rules):
-            if not rule[CONF_ENTITY_ID]:  # static rule
-                self.rule_alerts[idx] = bool(
-                    rule.get(CONF_ENABLED, True)
-                ) and self._cond_ok(rule)
-        for entity_id in {r[CONF_ENTITY_ID] for r in self.rules if r[CONF_ENTITY_ID]}:
-            self.refresh_entity(entity_id)
+        for rule in self.rules:
+            self._evaluate(rule)
 
     @property
     def active_alerts(self) -> dict[int, tuple[str, str]]:
         """Return led -> (color, effect) for everything currently alerting."""
         leds: dict[int, tuple[str, str]] = {}
-        for idx, rule in enumerate(self.rules):
-            if not self.rule_alerts.get(idx):
+        for rule in self.rules:
+            if not self.rule_alerts.get(rule[CONF_ID]):
                 continue
             if rule[CONF_EFFECT] == "fill":
                 state = self.hass.states.get(rule[CONF_ENTITY_ID])
@@ -448,25 +568,47 @@ class TaskMapManager:
         return leds
 
     @property
-    def all_leds(self) -> set[int]:
+    def mapped_leds(self) -> set[int]:
+        """LEDs that a rule, manual alert or the week board currently uses."""
         leds: set[int] = set()
         for rule in self.rules:
             leds.update(rule[CONF_LEDS])
         leds.update(self.manual_alerts)
         leds.update(self.week_leds)
-        if self.snapshot:
-            leds.update(self.snapshot)
         return leds
 
     @property
+    def firing_rules(self) -> list[dict]:
+        """Alert rules that are firing (fill bars and static lights excluded)."""
+        return [
+            rule
+            for rule in self.rules
+            if is_alert_rule(rule) and self.rule_alerts.get(rule[CONF_ID])
+        ]
+
+    @property
+    def alert_count(self) -> int:
+        return len(self.firing_rules) + len(self.manual_alerts)
+
+    @property
     def alerting_entities(self) -> list[str]:
-        return sorted(
-            {
-                self.rules[idx][CONF_ENTITY_ID]
-                for idx, alerting in self.rule_alerts.items()
-                if alerting and idx < len(self.rules)
-            }
-        )
+        return sorted({rule[CONF_ENTITY_ID] for rule in self.firing_rules})
+
+    def visible_leds(self) -> dict[int, tuple[str, str]]:
+        """led -> (color, effect) for what the strip should be showing now.
+
+        Colors are before intensity and night dimming.
+        """
+        if self._in_quiet() and self.quiet_mode in ("hide", "strip_off"):
+            return {}
+        # Global pause silences rules and manual alerts on the strip; the week
+        # board and pet keep running, and binary sensors stay truthful about
+        # the underlying states.
+        active = {} if self.paused else self.active_alerts
+        # week board sits underneath alerts: alerts on shared LEDs win
+        for led, color in self._week_frame().items():
+            active.setdefault(led, (color, "solid"))
+        return active
 
     # ---------- WLED control ----------
 
@@ -481,36 +623,47 @@ class TaskMapManager:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Could not fetch WLED info from %s: %s", self.host, err)
 
-    async def _take_snapshot(self) -> None:
-        """Remember what mapped LEDs showed before we start painting."""
-        if self.snapshot is not None:
+    async def _take_snapshot(self, leds: set[int]) -> None:
+        """Remember what these LEDs showed before we start painting them.
+
+        LEDs already in the snapshot keep their original color, so this can be
+        called again when more LEDs come into use during an alert.
+        """
+        missing = leds - (self.snapshot or {}).keys()
+        if self.snapshot is not None and not missing:
             return
+        colors: list[str] = []
         session = async_get_clientsession(self.hass)
         try:
             async with session.get(
                 f"http://{self.host}/json/live", timeout=10
             ) as resp:
-                data = await resp.json()
-                colors = data.get("leds", [])
-                # LEDs we previously painted hold alert colors, not the user's
-                # lighting — snapshot those as black, not as "background".
-                self.snapshot = {
-                    led: (OFF_COLOR if led in self._painted else colors[led])
-                    for led in self.all_leds
-                    if led < len(colors)
-                }
+                colors = (await resp.json()).get("leds", [])
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("No live snapshot from %s: %s", self.host, err)
-            self.snapshot = {}
+        # LEDs we previously painted hold alert colors, not the user's
+        # lighting — snapshot those as black, not as "background".
+        self.snapshot = {
+            **(self.snapshot or {}),
+            **{
+                led: (
+                    colors[led]
+                    if 0 <= led < len(colors) and led not in self._painted
+                    else OFF_COLOR
+                )
+                for led in missing
+            },
+        }
 
     def _background(self, led: int) -> str:
         if self.snapshot and led in self.snapshot:
             return self.snapshot[led]
         return OFF_COLOR
 
-    async def _send(self, i_array: list, turn_on: bool = False) -> None:
+    async def _send(self, i_array: list, turn_on: bool = False) -> bool:
+        """Write LEDs to the strip; returns whether WLED accepted them."""
         if not i_array:
-            return
+            return True
         payload: dict = {"seg": [{"id": self.segment, "i": i_array}]}
         if turn_on:
             payload["on"] = True
@@ -523,10 +676,12 @@ class TaskMapManager:
                     _LOGGER.warning(
                         "WLED at %s returned HTTP %s", self.host, resp.status
                     )
-                elif self._offline:
+                    return False
+                if self._offline:
                     self._offline = False
                     self.offline_since = None
                     _LOGGER.info("WLED at %s is reachable again", self.host)
+                return True
         except Exception as err:  # noqa: BLE001
             # Warn once, then stay quiet until the device recovers
             log = _LOGGER.debug if self._offline else _LOGGER.warning
@@ -534,65 +689,82 @@ class TaskMapManager:
             if not self._offline:
                 self.offline_since = dt_util.now().isoformat()
             self._offline = True
+            return False
+
+    def _needs_power(self, alerts: set) -> bool:
+        """Whether this repaint should also switch the strip on.
+
+        Only when something first appears or a new alert fires, so the user can
+        still turn the strip off during an alert. Ambient content (week board,
+        static lights, fill bars) must not keep a new alert from doing so.
+        """
+        return not self._had_active or bool(alerts - self._seen_alerts)
 
     async def push(self) -> None:
         """Reconcile the strip with the current alert state."""
+        if self._stopped:
+            return
         self._on_alert_transitions()
         async with self._lock:
-            # Global pause silences rules and manual alerts on the strip;
-            # the week board and pet keep running, and binary sensors stay
-            # truthful about the underlying states.
-            active = {} if self.paused else self.active_alerts
-            # week board sits underneath alerts: alerts on shared LEDs win
-            for led, color in self._week_frame().items():
-                active.setdefault(led, (color, "solid"))
-            quiet = self._in_quiet()
-            hidden = quiet and self.quiet_mode in ("hide", "strip_off")
-
-            if active and not hidden:
-                await self._take_snapshot()
-                i_array: list = []
-                for led in sorted(self.all_leds):
-                    if led in active:
-                        color, effect = active[led]
-                        if self.intensity < 1.0:
-                            color = _dim(color, self.intensity)
-                        if quiet and self.quiet_mode == "dim":
-                            color = _dim(color, self.quiet_dim)
-                        if effect == "blink" and not self._phase:
-                            color = self._background(led)
-                        elif effect == "pulse" and not self._phase:
-                            color = _dim(color, PULSE_LOW_FACTOR)
-                    else:
-                        color = self._background(led)
-                    i_array.extend([led, color])
-                # Only force power on when alerts first appear, so the user
-                # can still turn the strip off during a blinking alert.
-                await self._send(i_array, turn_on=not self._had_alerts)
-                self._had_alerts = True
-                self._manage_blink(
-                    any(e != "solid" for _, e in active.values())
-                )
-                await self._update_painted(set(active) | self.pet_leds)
+            if self._stopped:
+                return
+            active = self.visible_leds()
+            if active:
+                await self._paint(active)
             else:
-                # No visible alerts: restore whatever the strip showed before
-                if self.snapshot is not None:
-                    i_array = []
-                    for led in sorted(self.all_leds):
-                        i_array.extend([led, self._background(led)])
-                    await self._send(i_array)
-                    self.snapshot = None
-                elif self._painted:
-                    # No snapshot (e.g. after restart) but LEDs still hold
-                    # alert colors from before: turn them off explicitly.
-                    await self._send(
-                        [v for led in sorted(self._painted) for v in (led, OFF_COLOR)]
-                    )
-                self._had_alerts = False
+                await self._restore()
+                self._had_active = False
+                self._seen_alerts = set()
                 self._manage_blink(False)
-                await self._update_painted(self.pet_leds)
 
         async_dispatcher_send(self.hass, f"{SIGNAL_UPDATE}_{self.entry.entry_id}")
+
+    async def _paint(self, active: dict[int, tuple[str, str]]) -> None:
+        dim = self.quiet_dim if self._in_quiet() and self.quiet_mode == "dim" else 1.0
+        mapped = self.mapped_leds
+        await self._take_snapshot(mapped | set(active))
+        # Include LEDs that were in use until now (cleared manual alert, edited
+        # or deleted rule), so they go back to their background.
+        leds = set(self.snapshot) | (self._painted - self.pet_leds)
+        i_array: list = []
+        for led in sorted(leds):
+            if led in active:
+                color, effect = active[led]
+                if self.intensity < 1.0:
+                    color = _dim(color, self.intensity)
+                if dim < 1.0:
+                    color = _dim(color, dim)
+                if effect == "blink" and not self._phase:
+                    color = self._background(led)
+                elif effect == "pulse" and not self._phase:
+                    color = _dim(color, PULSE_LOW_FACTOR)
+            else:
+                color = self._background(led)
+            i_array.extend([led, color])
+
+        alerts: set = set()
+        if not self.paused:
+            alerts = {r[CONF_ID] for r in self.firing_rules} | set(self.manual_alerts)
+        if await self._send(i_array, turn_on=self._needs_power(alerts)):
+            self._had_active = True
+            self._seen_alerts = alerts
+            # LEDs no longer in use are the user's again
+            self.snapshot = {
+                led: c for led, c in self.snapshot.items() if led in mapped
+            }
+            await self._update_painted(set(active) | self.pet_leds)
+        else:
+            await self._update_painted(self._painted | set(active))
+        self._manage_blink(any(effect != "solid" for _, effect in active.values()))
+
+    async def _restore(self) -> None:
+        """Put back whatever the strip showed before we painted on it."""
+        leds = set(self.snapshot or {}) | (self._painted - self.pet_leds)
+        if await self._send(
+            [v for led in sorted(leds) for v in (led, self._background(led))]
+        ):
+            self.snapshot = None
+            await self._update_painted(self.pet_leds)
 
     async def _set_strip_power(self, on: bool) -> None:
         session = async_get_clientsession(self.hass)
@@ -607,7 +779,8 @@ class TaskMapManager:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Could not reach WLED at %s: %s", self.host, err)
 
-    async def _get_strip_power(self) -> bool:
+    async def _get_strip_power(self) -> bool | None:
+        """Return whether the strip is on, or None if it can't be reached."""
         session = async_get_clientsession(self.hass)
         try:
             async with session.get(
@@ -615,17 +788,26 @@ class TaskMapManager:
             ) as resp:
                 return bool((await resp.json()).get("on", True))
         except Exception:  # noqa: BLE001
-            return True
+            return None
 
-    async def _apply_quiet_transition(self, entering: bool) -> None:
-        """Handle strip power for the strip_off quiet mode."""
-        if self.quiet_mode != "strip_off":
-            return
-        if entering:
-            self._strip_was_on = await self._get_strip_power()
-            await self._set_strip_power(False)
-        elif self._strip_was_on:
-            await self._set_strip_power(True)
+    async def _sync_quiet_power(self) -> None:
+        """Switch the strip off for strip_off quiet hours, and back afterwards."""
+        async with self._lock:
+            want_off = self.quiet_mode == "strip_off" and self._in_quiet()
+            if want_off and self._strip_was_on is None:
+                was_on = await self._get_strip_power()
+                if was_on is None:
+                    return  # unreachable: the next minute tick retries
+                self._strip_was_on = was_on
+                if was_on:
+                    await self._set_strip_power(False)
+            elif not want_off and self._strip_was_on is not None:
+                if self._strip_was_on:
+                    await self._set_strip_power(True)
+                self._strip_was_on = None
+            else:
+                return
+            await self._save_state()
 
     async def _save_state(self) -> None:
         await self._store.async_save(
@@ -633,6 +815,7 @@ class TaskMapManager:
                 "leds": sorted(self._painted),
                 "manual": {str(k): v for k, v in self.manual_alerts.items()},
                 "paused": self.paused,
+                "strip_was_on": self._strip_was_on,
             }
         )
 
@@ -648,6 +831,8 @@ class TaskMapManager:
 
     async def resync(self) -> None:
         """Fully repaint the strip (e.g. after the WLED device rebooted)."""
+        if self._stopped:
+            return
         async with self._lock:
             # The strip now shows its boot state: that IS the new background.
             self.snapshot = None
@@ -692,7 +877,8 @@ class TaskMapManager:
         """Briefly flash specific LEDs so the user can locate them."""
         strip_off_quiet = self._in_quiet() and self.quiet_mode == "strip_off"
         was_on = await self._get_strip_power() if strip_off_quiet else True
-        await self._take_snapshot()
+        async with self._lock:
+            await self._take_snapshot(self.mapped_leds | set(leds))
         for _ in range(times):
             await self._send(
                 [v for led in leds for v in (led, color)], turn_on=True
@@ -703,7 +889,7 @@ class TaskMapManager:
             )
             await asyncio.sleep(0.2)
         await self.push()
-        if strip_off_quiet and not was_on:
+        if strip_off_quiet and was_on is False:
             await self._set_strip_power(False)  # back to quiet-hours darkness
 
     # ---------- week board ----------
@@ -727,8 +913,8 @@ class TaskMapManager:
         w = self.week
         per = int(w.get("per_day", 5))
         start = int(w.get("start", 0))
-        color = str(w.get("color", "00A6FF")).lstrip("#").upper()
-        color2 = str(w.get("color2", "") or "").lstrip("#").upper()
+        color = parse_color(w.get("color")) or "00A6FF"
+        color2 = parse_color(w.get("color2")) or ""
         grad_rule = {CONF_COLOR: color, CONF_COLOR2: color2}
         now = dt_util.now()
         today = now.weekday()  # Mon=0
@@ -813,6 +999,8 @@ class TaskMapManager:
     async def _pet_tick(self) -> None:
         import math
 
+        if self._stopped or not self.pet_enabled:
+            return
         quiet = self._in_quiet()
         if quiet and self.quiet_mode in ("hide", "strip_off"):
             # pet sleeps during quiet hours: blank its pixels once
@@ -898,7 +1086,7 @@ class TaskMapManager:
     # ---------- timers ----------
 
     def _manage_blink(self, needed: bool) -> None:
-        if needed and self._unsub_blink is None:
+        if needed and self._unsub_blink is None and not self._stopped:
 
             @callback
             def _tick(_now) -> None:
@@ -925,15 +1113,16 @@ class TaskMapManager:
             async_log_entry is not None
             and "logbook" in self.hass.config.components
         )
-        for idx, rule in enumerate(self.rules):
-            if rule[CONF_EFFECT] == "fill" or not rule[CONF_ENTITY_ID]:
+        for rule in self.rules:
+            if not is_alert_rule(rule):
                 continue  # fill bars / static rules: logging would be noise
-            now = bool(self.rule_alerts.get(idx))
-            before = self._last_logged.get(idx)
+            rule_id = rule[CONF_ID]
+            now = bool(self.rule_alerts.get(rule_id))
+            before = self._last_logged.get(rule_id)
             if before is None or before == now:
-                self._last_logged[idx] = now
+                self._last_logged[rule_id] = now
                 continue
-            self._last_logged[idx] = now
+            self._last_logged[rule_id] = now
             entity_id = rule[CONF_ENTITY_ID]
             state = self.hass.states.get(entity_id)
             name = rule.get(CONF_NAME_) or (
@@ -962,31 +1151,45 @@ class TaskMapManager:
 
     # ---------- repairs & renames ----------
 
-    def _check_missing_entities(self) -> None:
-        """Raise a Repairs issue for rules watching entities that don't exist."""
+    @callback
+    def _check_missing_entities(self, _hass: HomeAssistant | None = None) -> None:
+        """Keep Repairs issues in step with rules whose entity doesn't exist.
+
+        Does nothing while Home Assistant is starting: entities that aren't in
+        the registry (e.g. YAML ones) may simply not have loaded yet.
+        """
+        if self.hass.state is not CoreState.running:
+            return
         registry = er.async_get(self.hass)
-        watched = {r[CONF_ENTITY_ID] for r in self.rules if r[CONF_ENTITY_ID]}
-        for entity_id in watched:
-            issue_id = f"missing_{self.entry.entry_id}_{entity_id}"
-            missing = (
-                self.hass.states.get(entity_id) is None
-                and registry.async_get(entity_id) is None
+        missing = {
+            rule[CONF_ENTITY_ID]
+            for rule in self.rules
+            if rule[CONF_ENTITY_ID]
+            and self.hass.states.get(rule[CONF_ENTITY_ID]) is None
+            and registry.async_get(rule[CONF_ENTITY_ID]) is None
+        }
+        for entity_id in missing - self._missing:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self._issue_id(entity_id),
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="missing_entity",
+                translation_placeholders={
+                    "entity_id": entity_id,
+                    "host": self.host,
+                },
             )
-            if missing:
-                ir.async_create_issue(
-                    self.hass,
-                    DOMAIN,
-                    issue_id,
-                    is_fixable=False,
-                    severity=ir.IssueSeverity.WARNING,
-                    translation_key="missing_entity",
-                    translation_placeholders={
-                        "entity_id": entity_id,
-                        "host": self.host,
-                    },
-                )
-            else:
-                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        self._clear_missing(self._missing - missing)
+        self._missing = missing
+
+    def _issue_id(self, entity_id: str) -> str:
+        return f"missing_{self.entry.entry_id}_{entity_id}"
+
+    def _clear_missing(self, entity_ids: set[str]) -> None:
+        for entity_id in entity_ids:
+            ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(entity_id))
 
     def _setup_rename_listener(self) -> None:
         """Rewrite rules automatically when a watched entity is renamed."""
@@ -1007,16 +1210,31 @@ class TaskMapManager:
             new = event.data.get("entity_id")
             if not old or not new or old == new:
                 return
-            if not any(r[CONF_ENTITY_ID] == old for r in self.rules):
-                return
+            options = dict(self.entry.options)
             rules = [
-                {**r, CONF_ENTITY_ID: new} if r[CONF_ENTITY_ID] == old else r
+                {
+                    **r,
+                    **{
+                        key: new
+                        for key in (CONF_ENTITY_ID, CONF_COND_ENTITY)
+                        if r[key] == old
+                    },
+                }
                 for r in self.rules
             ]
-            _LOGGER.info("Watched entity renamed %s -> %s; updating rules", old, new)
-            self.hass.config_entries.async_update_entry(
-                self.entry, options={**self.entry.options, CONF_MAPPINGS: rules}
-            )  # triggers reload via update listener
+            if rules != self.rules:
+                options[CONF_MAPPINGS] = rules
+            sources = self.pet.get("sources", [])
+            if old in sources:
+                options[CONF_PET] = {
+                    **self.pet,
+                    "sources": [new if s == old else s for s in sources],
+                }
+            if options == self.entry.options:
+                return
+            _LOGGER.info("Watched entity renamed %s -> %s; updating", old, new)
+            # applied by the update listener
+            self.hass.config_entries.async_update_entry(self.entry, options=options)
 
         self._unsub_registry = self.hass.bus.async_listen(
             er.EVENT_ENTITY_REGISTRY_UPDATED, _registry_updated
@@ -1030,76 +1248,25 @@ class TaskMapManager:
         self._painted = {int(x) for x in data.get("leds", [])}
         # manual (service-set) alerts survive restarts
         self.manual_alerts = {
-            int(k): str(v) for k, v in (data.get("manual") or {}).items()
+            int(k): color
+            for k, v in (data.get("manual") or {}).items()
+            if (color := parse_color(v))
         }
         self.paused = bool(data.get("paused", False))
-        # LEDs painted by a previous incarnation (deleted rules, restarts,
-        # disabled pet) that nothing current covers: turn them off now.
-        stale = self._painted - self.all_leds - self.pet_leds
-        if stale:
-            await self._send(
-                [v for led in sorted(stale) for v in (led, OFF_COLOR)]
-            )
-            await self._update_painted(self._painted - stale)
-        self._check_missing_entities()
-        self._setup_rename_listener()
-        entity_ids = sorted(
-            {r[CONF_ENTITY_ID] for r in self.rules if r[CONF_ENTITY_ID]}
-            | {r[CONF_COND_ENTITY] for r in self.rules if r.get(CONF_COND_ENTITY)}
+        self._strip_was_on = data.get("strip_was_on")
+        self._unsub_started = async_at_started(
+            self.hass, self._check_missing_entities
         )
-        if entity_ids:
+        self._setup_rename_listener()
+        self._watch_entities()
 
-            @callback
-            def _state_changed(event: Event) -> None:
-                changed = event.data["entity_id"]
-                self.refresh_entity(changed)
-                # a condition entity changing re-evaluates the rules it gates
-                for idx, rule in enumerate(self.rules):
-                    if rule.get(CONF_COND_ENTITY) != changed:
-                        continue
-                    if rule[CONF_ENTITY_ID]:
-                        self.refresh_entity(rule[CONF_ENTITY_ID])
-                    else:  # static rule gated by a condition
-                        self.rule_alerts[idx] = bool(
-                            rule.get(CONF_ENABLED, True)
-                        ) and self._cond_ok(rule)
-                self.hass.async_create_task(self.push())
+        @callback
+        def _minute(_now) -> None:
+            self.hass.async_create_task(self._minute_tick())
 
-            self._unsub_state = async_track_state_change_event(
-                self.hass, entity_ids, _state_changed
-            )
-
-        if self.quiet_mode != "off":
-
-            @callback
-            def _minute(_now) -> None:
-                quiet = self._in_quiet()
-                if quiet != self._was_quiet:
-                    self._was_quiet = quiet
-
-                    async def _transition() -> None:
-                        await self._apply_quiet_transition(quiet)
-                        await self.push()
-
-                    self.hass.async_create_task(_transition())
-
-            self._was_quiet = self._in_quiet()
-            self._unsub_minute = async_track_time_interval(
-                self.hass, _minute, timedelta(seconds=60)
-            )
-            # If HA (re)starts inside a strip_off quiet window, apply it now
-            if self._was_quiet and self.quiet_mode == "strip_off":
-                await self._set_strip_power(False)
-
-        if self.week_enabled:
-
-            @callback
-            def _week_tick(_now) -> None:
-                self.hass.async_create_task(self.push())
-
-            self._unsub_week = async_track_time_interval(
-                self.hass, _week_tick, timedelta(seconds=60)
-            )
+        self._unsub_minute = async_track_time_interval(
+            self.hass, _minute, timedelta(seconds=60)
+        )
 
         @callback
         def _health(_now) -> None:
@@ -1111,28 +1278,123 @@ class TaskMapManager:
 
         self.refresh_all()
         self._manage_pet()
+        self._was_quiet = self._in_quiet()
+        await self._sync_quiet_power()
+        # Also turns off LEDs painted by a previous run (deleted rules,
+        # restarts, disabled pet) that nothing covers anymore.
+        await self.push()
+
+    def _watch_entities(self) -> None:
+        """(Re)subscribe to every entity the current rules depend on."""
+        if self._unsub_state:
+            self._unsub_state()
+            self._unsub_state = None
+        entity_ids = {
+            rule[key]
+            for rule in self.rules
+            for key in (CONF_ENTITY_ID, CONF_COND_ENTITY)
+            if rule[key]
+        }
+        if not entity_ids:
+            return
+
+        @callback
+        def _state_changed(event: Event) -> None:
+            changed = event.data["entity_id"]
+            for rule in self.rules:
+                if changed in (rule[CONF_ENTITY_ID], rule[CONF_COND_ENTITY]):
+                    self._evaluate(rule)
+            if changed in self._missing:
+                self._check_missing_entities()
+            self.hass.async_create_task(self.push())
+
+        self._unsub_state = async_track_state_change_event(
+            self.hass, sorted(entity_ids), _state_changed
+        )
+
+    async def _minute_tick(self) -> None:
+        """Advance quiet hours and the week board."""
+        if self._stopped:
+            return
+        quiet = self._in_quiet()
+        changed = quiet != self._was_quiet
+        self._was_quiet = quiet
+        await self._sync_quiet_power()
+        if changed or self.week_enabled:
+            await self.push()
+
+    async def async_apply_options(self) -> None:
+        """Apply edited rules and settings without a reload.
+
+        Reloading would lose the strip's background colors, running "for N
+        minutes" timers and silenced alerts on every edit.
+        """
+        # No awaits in this part, so the card never sees half-applied rules
+        before = {rule[CONF_ID]: rule for rule in self.rules}
+        self.rules = normalize_rules(self.entry.options.get(CONF_MAPPINGS, []))
+        after = {rule[CONF_ID]: rule for rule in self.rules}
+        for rule_id, old in before.items():
+            new = after.get(rule_id)
+            if new is None or any(new[key] != old[key] for key in TRIGGER_KEYS):
+                self._forget(rule_id)
+        self.week = self.entry.options.get(CONF_WEEK) or {}
+        self.pet = self.entry.options.get(CONF_PET) or {}
+        self._pet_pos = 0.0
+        self._pet_sleeping = False
+        self._was_quiet = self._in_quiet()
+        self._watch_entities()
+        self.refresh_all()
+        self._check_missing_entities()
+        self._manage_pet()
+        async_dispatcher_send(self.hass, f"{SIGNAL_RULES}_{self.entry.entry_id}")
+
+        async with self._lock:
+            if self._configured_segment != self.segment:
+                # LED numbers are per segment: clean up the old one first
+                await self._send(
+                    [
+                        v
+                        for led in sorted(self._painted | set(self.snapshot or {}))
+                        for v in (led, self._background(led))
+                    ]
+                )
+                self.segment = self._configured_segment
+                self.snapshot = None
+                await self._update_painted(set())
+        await self._sync_quiet_power()
         await self.push()
 
     async def async_stop(self) -> None:
+        self._stopped = True
         for unsub in (
+            self._unsub_started,
             self._unsub_state,
             self._unsub_blink,
             self._unsub_minute,
             self._unsub_registry,
             self._unsub_pet,
             self._unsub_health,
-            self._unsub_week,
         ):
             if unsub:
                 unsub()
         self._unsub_state = self._unsub_blink = self._unsub_pet = None
         self._unsub_minute = self._unsub_registry = None
-        self._unsub_health = self._unsub_week = None
-        for idx in list(self._pending):
-            self._cancel_pending(idx)
+        self._unsub_health = self._unsub_started = None
+        for rule_id in list(self._pending):
+            self._cancel_pending(rule_id)
+        self._clear_missing(self._missing)
+        self._missing = set()
+        async with self._lock:
+            pass  # let a write in progress finish before a new manager starts
 
 
 # ---------- websocket API (used by the Lovelace card) ----------
+
+
+def _acked_indexes(manager: TaskMapManager) -> list[int]:
+    return [
+        idx for idx, rule in enumerate(manager.rules) if rule[CONF_ID] in manager.acked
+    ]
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/get_config"})
@@ -1140,10 +1402,11 @@ class TaskMapManager:
 def ws_get_config(hass, connection, msg) -> None:
     entries = []
     for entry_id, manager in hass.data.get(DOMAIN, {}).items():
-        live = {led: c for led, (c, _e) in manager.active_alerts.items()}
-        for led, color in manager._week_frame().items():
-            if color != OFF_COLOR:
-                live.setdefault(led, color)
+        live = {
+            led: color
+            for led, (color, _effect) in manager.visible_leds().items()
+            if color != OFF_COLOR
+        }
         entries.append(
             {
                 "entry_id": entry_id,
@@ -1151,6 +1414,7 @@ def ws_get_config(hass, connection, msg) -> None:
                 "segment": manager.segment,
                 "led_count": manager.led_count,
                 "rules": manager.rules,
+                "revision": rules_revision(manager.rules),
                 "active": live,
                 "quiet": {
                     "start": manager.entry.options.get(CONF_QUIET_START, ""),
@@ -1162,9 +1426,11 @@ def ws_get_config(hass, connection, msg) -> None:
                 "pet": {**manager.pet, "mood": manager.pet_mood},
                 "week": dict(manager.week),
                 "alerting": [
-                    idx for idx, on in manager.rule_alerts.items() if on
+                    idx
+                    for idx, rule in enumerate(manager.rules)
+                    if manager.rule_alerts.get(rule[CONF_ID])
                 ],
-                "acked": sorted(manager.acked),
+                "acked": _acked_indexes(manager),
                 "offline": manager._offline,
                 "offline_since": manager.offline_since,
                 "paused": manager.paused,
@@ -1178,8 +1444,11 @@ def ws_get_config(hass, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/save_rules",
         vol.Required("entry_id"): str,
+        # revision the edit was based on; a mismatch is refused as a conflict
+        vol.Optional("revision"): str,
         vol.Required("rules"): [
             {
+                vol.Optional(CONF_ID, default=""): str,
                 vol.Required(CONF_ENTITY_ID): str,
                 vol.Required(CONF_LEDS): [int],
                 vol.Required(CONF_COLOR): str,
@@ -1204,11 +1473,22 @@ async def ws_save_rules(hass, connection, msg) -> None:
     if entry is None:
         connection.send_error(msg["id"], "not_found", "Config entry not found")
         return
-    rules = [normalize_rule(r) for r in msg["rules"]]
+    current = normalize_rules(entry.options.get(CONF_MAPPINGS, []))
+    if "revision" in msg and msg["revision"] != rules_revision(current):
+        connection.send_error(
+            msg["id"], "conflict", "The rules were changed somewhere else"
+        )
+        return
+    rules = msg["rules"]
+    if "revision" not in msg:
+        rules = adopt_rule_ids(rules, current)
+    rules = normalize_rules(rules)
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_MAPPINGS: rules}
     )
-    connection.send_result(msg["id"], {"ok": True})
+    connection.send_result(
+        msg["id"], {"ok": True, "rules": rules, "revision": rules_revision(rules)}
+    )
 
 
 @websocket_api.websocket_command(
@@ -1313,26 +1593,31 @@ async def ws_resync(hass, connection, msg) -> None:
     {
         vol.Required("type"): f"{DOMAIN}/ack_rule",
         vol.Required("entry_id"): str,
-        vol.Required("index"): vol.Coerce(int),
+        vol.Exclusive("index", "rule"): vol.Coerce(int),
+        vol.Exclusive("rule_id", "rule"): str,
     }
 )
 @websocket_api.async_response
 async def ws_ack_rule(hass, connection, msg) -> None:
     """Toggle acknowledgement of a currently-alerting rule."""
     manager = hass.data.get(DOMAIN, {}).get(msg["entry_id"])
-    if manager is None or not 0 <= msg["index"] < len(manager.rules):
+    rule = None
+    if manager is not None:
+        if "rule_id" in msg:
+            rule = manager.rule_by_id(msg["rule_id"])
+        elif 0 <= msg.get("index", -1) < len(manager.rules):
+            rule = manager.rules[msg["index"]]
+    if rule is None:
         connection.send_error(msg["id"], "not_found", "Rule not found")
         return
-    idx = msg["index"]
-    if idx in manager.acked:
-        manager.acked.pop(idx)
+    if rule[CONF_ID] in manager.acked:
+        manager.acked.pop(rule[CONF_ID])
     else:
-        rule = manager.rules[idx]
         state = manager.hass.states.get(rule[CONF_ENTITY_ID])
-        manager.acked[idx] = state.state if state else ""
-    manager.refresh_entity(manager.rules[idx][CONF_ENTITY_ID])
+        manager.acked[rule[CONF_ID]] = state.state if state else ""
+    manager._evaluate(rule)
     await manager.push()
-    connection.send_result(msg["id"], {"acked": sorted(manager.acked)})
+    connection.send_result(msg["id"], {"acked": _acked_indexes(manager)})
 
 
 @websocket_api.websocket_command(
@@ -1371,7 +1656,7 @@ async def ws_save_pet(hass, connection, msg) -> None:
         vol.Required("type"): f"{DOMAIN}/test_rule",
         vol.Required("entry_id"): str,
         vol.Required(CONF_LEDS): [int],
-        vol.Required(CONF_COLOR): str,
+        vol.Required(CONF_COLOR): _color_schema,
     }
 )
 @websocket_api.async_response
@@ -1381,7 +1666,7 @@ async def ws_test_rule(hass, connection, msg) -> None:
         connection.send_error(msg["id"], "not_found", "Device not found")
         return
     await manager.flash(
-        [int(x) for x in msg[CONF_LEDS]], msg[CONF_COLOR].lstrip("#").upper()
+        [int(x) for x in msg[CONF_LEDS]], msg[CONF_COLOR]
     )
     connection.send_result(msg["id"], {"ok": True})
 
@@ -1473,7 +1758,10 @@ async def _handle_webhook(hass, webhook_id: str, request) -> None:
         if action == "clear":
             manager.manual_alerts.pop(led, None)
         else:
-            color = str(data.get("color", DEFAULT_COLOR)).lstrip("#").upper()
+            color = parse_color(data.get("color", DEFAULT_COLOR))
+            if color is None:
+                _LOGGER.warning("Ignoring webhook alert with an invalid color")
+                return
             manager.manual_alerts[led] = color
     await manager._save_state()
     await manager.push()
@@ -1482,8 +1770,56 @@ async def _handle_webhook(hass, webhook_id: str, request) -> None:
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
+def _service_manager(hass: HomeAssistant, call: ServiceCall) -> TaskMapManager:
+    """Resolve which strip a service call is for.
+
+    Without an entry_id that's the first configured strip, whatever order the
+    strips happened to load in.
+    """
+    entry_id = call.data.get(ATTR_ENTRY_ID)
+    if entry_id is None:
+        entries = hass.config_entries.async_entries(DOMAIN)
+        entry_id = entries[0].entry_id if entries else None
+    manager = hass.data.get(DOMAIN, {}).get(entry_id)
+    if manager is None:
+        raise ServiceValidationError(
+            f"WLED Task Map strip {entry_id or ''} is not set up or not loaded"
+        )
+    return manager
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    async def handle_set_alert(call: ServiceCall) -> None:
+        manager = _service_manager(hass, call)
+        manager.manual_alerts[call.data[ATTR_LED]] = call.data[ATTR_COLOR]
+        await manager._save_state()
+        await manager.push()
+
+    async def handle_clear_alert(call: ServiceCall) -> None:
+        manager = _service_manager(hass, call)
+        manager.manual_alerts.pop(call.data[ATTR_LED], None)
+        await manager._save_state()
+        await manager.push()
+
+    async def handle_clear_all(call: ServiceCall) -> None:
+        manager = _service_manager(hass, call)
+        manager.manual_alerts.clear()
+        await manager._save_state()
+        await manager.push()
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_SET_ALERT, handle_set_alert, schema=SET_ALERT_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_CLEAR_ALERT, handle_clear_alert, schema=CLEAR_ALERT_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_CLEAR_ALL, handle_clear_all, schema=CLEAR_ALL_SCHEMA
+    )
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Register the card as soon as the integration loads.
+    """Register the card and services as soon as the integration loads.
 
     Doing this here instead of only in async_setup_entry closes the window where
     the frontend serves index.html (which bakes in the extra JS URLs) before the
@@ -1491,11 +1827,35 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     fetches the card and shows "Configuration error" until a full reload.
     """
     await _async_setup_shared(hass)
+    _async_register_services(hass)
     return True
 
 
+def _async_migrate_rule_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Give rules saved by older versions an id, keeping their entities."""
+    stored = entry.options.get(CONF_MAPPINGS, [])
+    if all(rule.get(CONF_ID) for rule in stored):
+        return
+    rules = normalize_rules(stored)
+    registry = er.async_get(hass)
+    for idx, (old, new) in enumerate(zip(stored, rules)):
+        if old.get(CONF_ID):
+            continue
+        # entities used to be identified by the rule's position in the list
+        entity_id = registry.async_get_entity_id(
+            "binary_sensor", DOMAIN, f"{entry.entry_id}_rule_{idx}"
+        )
+        if entity_id:
+            registry.async_update_entity(
+                entity_id, new_unique_id=f"{entry.entry_id}_rule_{new[CONF_ID]}"
+            )
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_MAPPINGS: rules}
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    await _async_setup_shared(hass)
+    _async_migrate_rule_ids(hass, entry)
 
     manager = TaskMapManager(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = manager
@@ -1518,38 +1878,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         lambda: webhook.async_unregister(hass, manager.webhook_id)
     )
 
-    async def handle_set_alert(call: ServiceCall) -> None:
-        manager.manual_alerts[int(call.data[ATTR_LED])] = call.data[
-            ATTR_COLOR
-        ].lstrip("#")
-        await manager._save_state()
-        await manager.push()
-
-    async def handle_clear_alert(call: ServiceCall) -> None:
-        manager.manual_alerts.pop(int(call.data[ATTR_LED]), None)
-        await manager._save_state()
-        await manager.push()
-
-    async def handle_clear_all(call: ServiceCall) -> None:
-        manager.manual_alerts.clear()
-        await manager._save_state()
-        await manager.push()
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_SET_ALERT, handle_set_alert, schema=SET_ALERT_SCHEMA
-    )
-    hass.services.async_register(
-        DOMAIN, SERVICE_CLEAR_ALERT, handle_clear_alert, schema=CLEAR_ALERT_SCHEMA
-    )
-    hass.services.async_register(DOMAIN, SERVICE_CLEAR_ALL, handle_clear_all)
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_update_listener))
     return True
 
 
 async def _update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
+    manager: TaskMapManager | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if manager is None:
+        return
+    if entry.data[CONF_HOST] != manager.host or entry.title != manager.title:
+        await hass.config_entries.async_reload(entry.entry_id)
+    else:
+        await manager.async_apply_options()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

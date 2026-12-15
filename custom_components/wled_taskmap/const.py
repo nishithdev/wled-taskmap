@@ -7,6 +7,7 @@ CONF_SEGMENT = "segment"
 CONF_MAPPINGS = "mappings"
 
 # Rule keys
+CONF_ID = "id"  # stable identity; survives edits and reorders
 CONF_ENTITY_ID = "entity_id"
 CONF_LEDS = "leds"
 CONF_COLOR = "color"
@@ -68,7 +69,9 @@ SERVICE_CLEAR_ALL = "clear_all"
 
 ATTR_LED = "led"
 ATTR_COLOR = "color"
+ATTR_ENTRY_ID = "entry_id"
 
 SIGNAL_UPDATE = f"{DOMAIN}_update"
+SIGNAL_RULES = f"{DOMAIN}_rules"  # rules were edited
 
 CARD_URL = f"/{DOMAIN}/wled-taskmap-card.js"

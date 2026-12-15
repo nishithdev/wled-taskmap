@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+node_modules/
+.venv/
+.pytest_cache/

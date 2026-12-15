@@ -161,6 +161,10 @@ action:
 
 `wled_taskmap.clear_alert` (with `led`) turns it back off; `wled_taskmap.clear_all` clears all manual alerts.
 
+## Updating
+
+Some releases need a small change on your side, for example in automations. Check the **[changelog](https://github.com/nishithdev/wled-taskmap/blob/main/CHANGELOG.md)** before you update.
+
 ## Manual installation (without HACS)
 
 Download this repository, copy the `custom_components/wled_taskmap` folder into your Home Assistant `config/custom_components/` folder, restart HA, then continue from **Step 2**.

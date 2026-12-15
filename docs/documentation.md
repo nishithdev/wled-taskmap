@@ -38,7 +38,7 @@ In the card you can:
 - See the strip as one dot per LED (count is read live from the device).
 - **Add alert**: tap/drag LEDs → pick entity (autocomplete) → tap trigger states (chips are entity-aware: enum/select options, climate HVAC modes, domain defaults, current state) → pick color → save.
 - **Edit** ✏️ or **delete** 🗑 any rule. Edits pre-select the rule's LEDs on the strip.
-- Saves apply instantly (websocket → config entry update → reload).
+- Saves apply instantly, without interrupting other alerts, silences or "only after" timers.
 
 ## Rule model
 
@@ -57,6 +57,7 @@ Rules are stored in the config entry options:
 - `color` — RRGGBB hex, no `#`.
 - `alert_states` — comma-separated, case-insensitive.
 - Rules from versions before 0.4.0 (`led` + `led_count`) are migrated automatically.
+- `id` — assigned automatically; ties the rule to its binary sensor, so edits and reordering don't mix them up.
 - If two rules light the same LED, the rule lower in the list wins.
 
 ## State matching details
@@ -73,7 +74,7 @@ Each rule has an effect:
 - **solid** (default)
 - **blink** — on/off every second, for critical alerts
 - **pulse** — full/dim breathing
-- **fill** — a live progress bar: the rule's LEDs fill proportionally to the entity's numeric value, scaled between the rule's *from* and *to* values (e.g. 0→100 for a print-progress sensor, 0→10 for a to-do list count). States are ignored for fill rules; they track the value whenever it's numeric, and fill rules are not written to the Logbook.
+- **fill** — a live progress bar: the rule's LEDs fill proportionally to the entity's numeric value, scaled between the rule's *from* and *to* values (e.g. 0→100 for a print-progress sensor, 0→10 for a to-do list count). Set *from* higher than *to* for a bar that fills as the value drops. States are ignored for fill rules; they track the value whenever it's numeric, and fill rules are not written to the Logbook.
 
 Blink/pulse are driven by Home Assistant, so they work per-LED even though WLED effects are per-segment.
 
@@ -120,7 +121,7 @@ Each rule has an optional delay: the condition must hold continuously for N minu
 
 ## Repairs and entity renames
 
-- If a watched entity is **renamed**, rules update automatically — nothing breaks.
+- If a watched entity is **renamed**, rules, their "only while" conditions and the pet's watch list update automatically.
 - If a watched entity is **deleted**, a warning appears in Settings → Repairs pointing at the dead rule so you can edit or remove it in the card.
 
 ## Alert history (Logbook)
@@ -178,7 +179,9 @@ Tap 🔦 on any rule to flash its LEDs three times on the physical strip. Tap a 
 | `wled_taskmap.clear_alert` | `led` (int) | Clear one manual alert. |
 | `wled_taskmap.clear_all` | — | Clear all manual alerts. |
 
-Manual alerts layer on top of rule-driven alerts and are kept in memory (cleared on HA restart). Use them for things that aren't entities: automation failure handlers, webhooks, CI pipelines.
+All three also accept an optional `entry_id` to choose the strip when you have several; without it they use the first strip you added.
+
+Manual alerts layer on top of rule-driven alerts and survive Home Assistant restarts. Use them for things that aren't entities: automation failure handlers, webhooks, CI pipelines.
 
 ```yaml
 action:
@@ -191,7 +194,7 @@ action:
 Each device provides:
 
 - **`switch.<name>_pause_alerts`** — flip on to silence all rule and manual alerts on the strip (the week board and pet keep running, and binary sensors stay truthful). Persisted across restarts; the card shows a banner with a Resume button while paused. Use it in automations: "pause LED alerts when the movie starts."
-- **`binary_sensor.<name>_alert_<rule>`** — one per alert rule (fill bars and static lights excluded): `on` while that rule fires, with `watched_entity`, `leds`, and `acknowledged` attributes. Gives every alert a history graph and lets other automations chain off it. Note: entities map to rules by list position, so reordering rules reassigns them.
+- **`binary_sensor.<name>_alert_<rule>`** — one per alert rule (fill bars and static lights excluded): `on` while that rule fires, with `watched_entity`, `leds`, and `acknowledged` attributes. Gives every alert a history graph and lets other automations chain off it. Each entity stays with its rule when rules are reordered or edited, and is removed when the rule is deleted.
 - **`button.<name>_resync`** — repaints the whole strip, same as the card's ↻ sync.
 - **`sensor.<name>_active_alerts`** — see below.
 
@@ -218,7 +221,7 @@ Body fields: `led` (int), `color` (hex, optional), `action` — `set` (default),
 
 Each device adds `sensor.<name>_active_alerts`:
 
-- **State** — number of currently-lit alerts.
+- **State** — number of active alerts: firing alert rules plus manual alerts, however many LEDs each uses. Fill bars and static lights don't count.
 - `alerting_entities` — which watched entities are alerting.
 - `manual_leds` — LEDs lit via `set_alert`.
 - `watched` — all rules (entity + LEDs).
@@ -229,12 +232,12 @@ Useful for notifications, e.g. *"notify me when active alerts > 0 for 10 minutes
 
 Used by the card; available to other frontends:
 
-- `wled_taskmap/get_config` → `{entries: [{entry_id, host, segment, led_count, rules, active}]}`
-- `wled_taskmap/save_rules` `{entry_id, rules: [...]}` → replaces all rules for that entry.
+- `wled_taskmap/get_config` → `{entries: [{entry_id, host, segment, led_count, rules, revision, active}]}`
+- `wled_taskmap/save_rules` `{entry_id, rules: [...], revision?}` → replaces all rules for that entry and returns the saved `rules` and new `revision`. Pass the `revision` you read to get a `conflict` error instead of overwriting someone else's edit.
 
 ## Multiple WLED devices
 
-Add the integration once per WLED device (each with its own IP). Add one card per device, setting `entry_id` in the card YAML to bind it to a specific device. Services currently target the first loaded device.
+Add the integration once per WLED device (each with its own IP). Add one card per device, setting `entry_id` in the card YAML to bind it to a specific device. Services use the first strip you added unless you pass `entry_id`.
 
 ## Troubleshooting
 

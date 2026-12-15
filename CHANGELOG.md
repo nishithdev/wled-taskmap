@@ -41,11 +41,12 @@ Sensors used to follow a rule's position in the list, so deleting or reordering 
 ### When updating
 
 - **Avoid updating during "turn strip off" quiet hours.** If you do, the strip stays off the next morning, once. Turn it on by hand.
-- **Reload your dashboards afterwards.** In the companion app, reset the frontend cache: Settings → Companion App → Debugging.
+- **Reload your dashboards afterwards.** If the companion app still shows the old card, reset its frontend cache once: Settings → Companion App → Debugging. Later updates shouldn't need this, unless you manage dashboard resources in YAML.
 - **Going back to an older version** creates new alert sensors, so make a Home Assistant backup first.
 
 ### Fixed
 
+- The companion app and browsers pick up new versions of the card. It is now registered as a dashboard resource, and a dashboard left open during an update shows a Reload button.
 - Numeric conditions such as "below 20" can be added again.
 - Security: colors, entity states and imported backups can no longer inject code into the dashboard. Updating is recommended for everyone.
 - Clearing a manual alert turns its LED off even while another alert is active.

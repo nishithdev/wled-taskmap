@@ -2,7 +2,7 @@
    Add via dashboard: type "custom:wled-taskmap-card" (appears in the card picker). */
 
 // Keep in step with "version" in manifest.json (checked by the tests)
-const CARD_VERSION = "0.19.0";
+const CARD_VERSION = "0.20.0";
 
 const SUGGESTED_STATES = ["unavailable", "unknown", "error", "problem", "on", "off", "open", "failed", "idle"];
 

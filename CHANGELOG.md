@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.20.0 (unreleased)
+## 0.20.0 (2026-12-15)
 
 ### ⚠️ Breaking changes: check these before updating
 
